@@ -145,19 +145,45 @@ core is **read-only** except for `trim`, which only touches DiskTop's own memory
 - **Dry run is the default**: nothing is touched until you disable it in `S` > `D`.
 - Deletions go to the **Recycle Bin** via `trash_win` (a ctypes + Windows Shell call that works even on accented profile paths like `C:\Users\caméléon`) with `send2trash` as fallback. Permanent delete only happens when the caller explicitly opts in.
 - Hard-blocked by `safety.py`: drive roots, `C:\Windows` + subfolders, `Program Files`, `ProgramData`, `..` traversal, relative paths, the app's own folder, **and NTFS junctions/reparse points** (`Local Settings`, `Application Data`, …).
-- Unreadable directories are skipped cleanly; **junctions and symlinks are never followed during scans** — this fixes a bug where every file under a junction was counted twice (double-sized folders, phantom duplicates).
+- **Unreadable folders never stop a scan and are never hidden**: each one is counted, flagged in the tree and listed with its real error (path + message) in every report, with the access-denied count. One bad folder, one broken junction or one unexpected error can no longer abort a scan.
+- **Junctions and symlinks are never followed during scans** — this fixes a bug where every file under a junction was counted twice (double-sized folders, phantom duplicates).
 - "Dernière utilisation" is only ever shown as an **estimate derived from file mtimes** and labelled as such — Windows does not expose true usage dates.
 
 ## Performance notes
 
-- `os.scandir()` + a thread-pool per-directory walker; the GIL is released by OS calls so parallelism helps on NVMe.
-- Bounded-memory collectors keep only the top 500 biggest files and 30 000 old-file candidates.
+- `os.scandir()` + a **bounded worker pool fed by one shared directory queue**. The pool size is capped (16 threads): more threads only add contention. The previous design created one future per directory and submitted from inside workers — on a million-directory disk that is a million scheduled objects.
+- **Bounded-memory collectors use a top-K min-heap.** A file that cannot enter the top 5 000 biggest or the top 30 000 old-file candidates is dropped before any dict is created. Measured on 400 000 file records: 0.21 s → 0.04 s (~5×), and no longer 400 000 live dicts.
+- Measured on a synthetic 36 300-file tree (Linux, tmpfs, 16 workers): 0.396 s → 0.375 s median for a full scan, with identical file counts, byte totals and collector results. The gain grows with the number of directories, which is where the old per-directory futures hurt.
+- The roll-up is iterative, so very deep trees cannot hit the Python recursion limit.
 - Trees are compacted before caching; the JSON cache lives in `%LOCALAPPDATA%\DiskScope\cache.json` and makes menu switching instant.
 - **Optional native accelerator:** if a C compiler is present, `run.bat` / `run.sh`
   build `native/dufast` (from `native/dufast.c`) to size cache/temp folders faster.
   It is used only when it exists and returns a positive size; otherwise the
   pure-Python walker runs — so it can never change a reported number or break.
   Disable it anytime with `DISKSCOPE_NO_NATIVE=1`.
+
+## Report exports — same facts in every format
+
+`report.txt`, `report.json`, `report.html` and `report.csv` are built from the same
+model, so they always show the same facts: generated / last-scan dates, the scan
+summary (files, bytes, duration, files per second), disks with used/free, top space
+users, potential cleanup, largest and oldest large file, games, applications,
+unreadable folders and the recommendations.
+
+- **txt** — plain text, aligned columns, no ANSI, safe to mail.
+- **json** — `schema: 2` plus the full `scan` block (`files`, `bytes`, `duration`,
+  `files_per_second`, `errors`, `access_denied`, `error_samples`).
+- **html** — one self-contained file (inline CSS), every path HTML-escaped.
+- **csv** — one table with a **stable schema** and `;` delimiter, written as
+  UTF-8 with a BOM so Excel shows accents correctly:
+
+  ```text
+  section;kind;name;path;size_bytes;size_human;used_bytes;free_bytes;count;detail
+  ```
+
+  `section` is one of `meta`, `drive`, `top_user`, `bigfile`, `game`,
+  `cleanup_safe`, `cleanup_review`, `unreadable`, `insight`. Every row has the same
+  ten columns, so the file can be filtered or pivoted without parsing headings.
 
 ## Project layout
 
@@ -186,7 +212,7 @@ run.sh           one-file bash launcher (Git Bash / WSL / Linux / macOS)
 DiskTop.spec     PyInstaller recipe for the single-file executable
 build_exe.bat     builds dist\DiskTop.exe on Windows (pip install pyinstaller)
 build_exe.sh     same build for bash/CI
-tests/           pytest suite (safety, scanner, cache, filters, reports, native, launchers, locale)
+tests/           pytest suite (safety, scanner + error stats, cache, filters, reports, native, launchers, locale)
 ```
 
 ## Requirements
@@ -199,8 +225,9 @@ tests/           pytest suite (safety, scanner, cache, filters, reports, native,
 
 ## Tests & CI
 
-A pytest suite covers the safety guards, the scanner, the cache, the
-filter mini-language, the duplicate finder and the report exporters:
+A pytest suite covers the safety guards, the scanner (including unreadable
+folders, unexpected errors and deep trees), the cache, the filter mini-language,
+the duplicate finder and every report exporter:
 
 ```bat
 pip install pytest
@@ -211,6 +238,29 @@ Every push runs the suite plus `--selftest` on **Windows and Linux** across
 Python 3.10 / 3.12 / 3.13 (`.github/workflows/ci.yml`).
 
 ## Changelog
+
+### 2.6.0
+- **Parallel scan hardening**: the scanner now uses one bounded worker pool fed
+  by a shared directory queue instead of one future per directory. Every worker
+  runs inside `try/finally`, so a surprise exception can no longer leave the scan
+  waiting forever, and a broken entry no longer aborts the rest of its folder.
+  The roll-up is iterative, so a very deep tree cannot hit the recursion limit.
+- **Unreadable folders are reported, not hidden**: each one increments `errors`
+  and `access_denied`, is flagged with `error: true` in the tree, and is kept in
+  a bounded `error_samples` list. The console warns after each drive, and every
+  report (txt / json / html / csv) lists the paths with their real error message.
+  Permission errors are not retried; transient Windows locks get one short retry.
+- **Faster big-disk scans**: the big/old collectors became top-K min-heaps, so a
+  file below the current threshold costs nothing (no dict). The old-file set is
+  trimmed continuously instead of being re-sorted in huge batches.
+- **Clearer reports**: one shared report model for all four formats, a scan
+  summary line in txt/html, an "unreadable folders" section, and a CSV rebuilt as
+  a single stable table (`section;kind;name;path;size_bytes;size_human;used_bytes;free_bytes;count;detail`)
+  with a UTF-8 BOM for Excel. The CSV `used` column now uses the real measured
+  value instead of `total - free`, and section/column names are no longer
+  hard-coded French.
+- **Tests**: 22 new tests (scanner error stats, hang resistance, deep trees,
+  CSV schema/BOM, report scan block); 94 passing here, 7 platform-gated.
 
 ### 2.5.0
 - **GitHub redirect, everywhere**: the main menu now carries a colour-coded key set
