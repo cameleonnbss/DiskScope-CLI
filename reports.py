@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 import i18n
+import i18n_extra  # noqa: F401 - merges the report/scan-error strings into i18n
 import ui
 
 REPORT_SCHEMA = 2
