@@ -87,6 +87,11 @@ class App:
         tops: dict[str, Any] = {}
         t0 = time.monotonic()
         total_files = 0
+        total_bytes = 0
+        total_errors = 0
+        total_denied = 0
+        error_samples: list[dict[str, str]] = []
+        cancelled = False
         for d in targets:
             mount = d["mount"]
             if quick:
@@ -114,6 +119,16 @@ class App:
             all_big.extend(big)
             all_old.extend(old)
             total_files += stats["files"]
+            total_bytes += stats["bytes"]
+            total_errors += stats["errors"]
+            total_denied += stats["access_denied"]
+            cancelled = cancelled or bool(stats.get("cancelled"))
+            for sample in stats["error_samples"]:
+                if len(error_samples) < scanner.ERROR_SAMPLES:
+                    error_samples.append(sample)
+            if stats["errors"]:
+                ui.warn(i18n.t("vw_scan_errors", n=stats["errors"],
+                               denied=stats["access_denied"]))
         duration = time.monotonic() - t0
         if not quick:
             try:
@@ -135,7 +150,11 @@ class App:
             self.cache["bigfiles"] = all_big[:BIG_KEEP]
             self.cache["oldfiles"] = dedup_old[:30000]
             cache_mod.update_meta(self.cache, duration=duration, files=total_files,
-                                  quick=quick)
+                                  bytes=total_bytes, errors=total_errors,
+                                  access_denied=total_denied,
+                                  error_samples=error_samples,
+                                  files_per_second=int(total_files / duration) if duration else 0,
+                                  cancelled=cancelled, quick=quick)
             if self.use_cache:
                 cache_mod.save(self.cache)
             ui.ok(i18n.t("vw_scan_done", n=f"{total_files:,}", dur=ui._fmt_dur(duration)))
@@ -261,9 +280,14 @@ def view_quick(app: App) -> None:
             _prog.prog.tick(done, 0, name)
     _prog.prog = None  # type: ignore[attr-defined]
 
+    top_stats = scanner.new_error_stats()
     with ui.ScanProgress(label=i18n.t("vw_top_folders", mount=mount)) as prog:
         _prog.prog = prog  # type: ignore[attr-defined]
-        rows = scanner.top_level_sizes(mount, stop=stop, on_progress=_prog)
+        rows = scanner.top_level_sizes(mount, stop=stop, on_progress=_prog,
+                                       stats=top_stats)
+    if top_stats["errors"]:
+        ui.warn(i18n.t("vw_scan_errors", n=top_stats["errors"],
+                       denied=top_stats["access_denied"]))
     ui.size_table([(name, size, i18n.t("cache_files", n=f"{files:,}")) for name, _p, size, files in rows[:15]],
                   title=i18n.t("vw_top_folders", mount=mount))
 
@@ -1073,6 +1097,11 @@ def selftest() -> int:
     check("history api", hasattr(cache_mod, "push_history"))
     import reports as _rep
     check("csv export", hasattr(_rep, "render_csv"))
+    check("csv schema", _rep.CSV_COLUMNS[:4] == ["section", "kind", "name", "path"]
+          and _rep.render_csv({"drives": []}).startswith("section;kind;name;path;"))
+    check("scanner error stats",
+          isinstance(scanner.new_error_stats().get("error_samples"), list)
+          and scanner.MAX_WORKERS >= 1)
     check("i18n ready", i18n.get_lang() in dict(i18n.LANGS) and bool(i18n.t("menu_scan")))
     import memory as _mem  # noqa: F401  import check
     check("memory backend", isinstance(_mem.native_active(), bool) and
