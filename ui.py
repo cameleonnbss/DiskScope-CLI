@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - rich is a hard dependency in practice
 
 APP_NAME = "DISKTOP"
 APP_SUB = "Windows Storage Analyzer"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 
 # Author / project links. Surfaced in the menu footer and openable from the
 # Settings ([G]) and the --github flag; used only to hand the user a redirect
