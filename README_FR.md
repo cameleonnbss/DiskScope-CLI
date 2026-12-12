@@ -108,6 +108,7 @@ absent. `DISKSCOPE_NO_NATIVE=1` le désactive. Le noyau est **en lecture seule**
 - **Aucune suppression automatique. Jamais.** Chaque retrait exige une confirmation explicite.
 - **Le dry-run est le mode par défaut** : rien n'est touché tant que vous ne le désactivez pas dans `S` > `D`.
 - Les suppressions partent dans la **Corbeille** via `trash_win` (appel ctypes + Shell Windows qui fonctionne même sur les profils accentués comme `C:\Users\caméléon`), avec `send2trash` en repli.
+- **Un dossier illisible n'arrête jamais un scan et n'est jamais caché** : il est compté (`errors`, `access_denied`), marqué dans l'arbre et listé avec son erreur réelle (chemin + message) dans chaque rapport. Une erreur inattendue ne peut plus bloquer ni interrompre l'analyse.
 - Bloqué matériellement par `safety.py` : racines de lecteur, `C:\Windows` + sous-dossiers, `Program Files`, `ProgramData`, traversée `..`, chemins relatifs, le propre dossier de l'app, **et les jonctions NTFS / points de reparse**.
 - La seule « action » mémoire est `trim` : elle ne libère que le jeu de travail de DiskTop lui-même, jamais celui d'un autre programme, et ne tue aucun processus.
 
@@ -120,6 +121,30 @@ absent. `DISKSCOPE_NO_NATIVE=1` le désactive. Le noyau est **en lecture seule**
 - Facultatif : `pyinstaller` pour construire le `DiskTop.exe` mono-fichier (`build_exe.bat`)
 
 ## Journal des modifications
+
+### 2.6.0
+- **Analyse parallèle durcie** : un seul pool de threads borné alimenté par une
+  file de dossiers partagée, à la place d'un future par dossier. Chaque worker
+  tourne dans un `try/finally` : une exception imprévue ne peut plus laisser le
+  scan bloqué, et une entrée cassée n'abandonne plus le reste de son dossier.
+  L'agrégation est itérative (arbres très profonds sans erreur de récursion).
+- **Dossiers illisibles visibles** : compteurs `errors` / `access_denied`, nœud
+  marqué `error: true`, échantillon borné `error_samples`, alerte console après
+  chaque disque, et section « DOSSIERS ILLISIBLES » avec l'erreur réelle dans
+  les rapports txt / json / html / csv. Les erreurs de permission ne sont pas
+  réessayées ; un verrou Windows passager bénéficie d'un seul nouvel essai.
+- **Scans plus rapides** : collecteurs gros/anciens en tas min top-K (un fichier
+  sous le seuil ne coûte plus rien), anciens fichiers tronqués en continu.
+  Mesuré : 400 000 entrées 0,21 s → 0,04 s (~5×) ; scan complet d'un arbre de
+  36 300 fichiers 0,396 s → 0,375 s, résultats identiques.
+- **Rapports plus clairs** : un modèle commun aux quatre formats, résumé du scan
+  en txt/html, section des dossiers illisibles, et CSV reconstruit en **une table
+  stable** (`section;kind;name;path;size_bytes;size_human;used_bytes;free_bytes;count;detail`)
+  avec BOM UTF-8 pour Excel. La colonne `used` utilise la valeur mesurée et non
+  plus `total - libre` ; les noms de sections ne sont plus codés en français.
+- **Tests** : 22 nouveaux tests (statistiques d'erreurs, anti-blocage, arbres
+  profonds, schéma CSV/BOM, bloc scan des rapports) ; 94 passent ici, 7 ignorés
+  selon la plateforme.
 
 ### 2.5.0
 - **Lien GitHub partout** : le menu principal est maintenant **codé par couleur**
